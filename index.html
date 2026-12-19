@@ -757,7 +757,7 @@
                     <i class="fa-solid fa-xmark text-2xl"></i>
                 </button>
                 <div class="flex items-center gap-4">
-                    <div class="w-18 h-18 sm:w-20 sm:h-20 rounded-2xl border-2 border-amber-400 overflow-hidden shrink-0 bg-slate-700 shadow-lg">
+                    <div class="w-[72px] h-[72px] sm:w-20 sm:h-20 rounded-2xl border-2 border-amber-400 overflow-hidden shrink-0 bg-slate-700 shadow-lg">
                         <img src="https://firebasestorage.googleapis.com/v0/b/k16-tony-ai-wisdom-platform.firebasestorage.app/o/assets%2F6av64EOvvqQNAIoXqcPfHC5BBeF3%2F1787580326393_ChatGPT%20Image%202026%E5%B9%B46%E6%9C%8819%E6%97%A5%20%E4%B8%8A%E5%8D%8811_16_14.png?alt=media&token=3c85de41-f36f-46e5-a97a-7bc7eb83a027" 
                              alt="TONY 楊文澤 老師" 
                              class="w-full h-full object-cover"
@@ -881,8 +881,13 @@
                                     <i class="fa-solid fa-headphones-simple"></i>
                                 </span>
                                 <div>
-                                    <h4 class="text-xs sm:text-sm font-bold text-slate-800 leading-tight">語音微課堂導讀</h4>
-                                    <p class="text-[11px] text-slate-400">支援 AI 口語講稿真人發聲 & 免金鑰極速朗讀</p>
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                        <h4 class="text-xs sm:text-sm font-bold text-slate-800 leading-tight">語音微課堂導讀</h4>
+                                        <span id="voice-cloud-badge" class="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-600">
+                                            <i class="fa-solid fa-cloud"></i> 首次生成自動存雲端
+                                        </span>
+                                    </div>
+                                    <p class="text-[11px] text-slate-400 mt-0.5">雲端 Storage 共享音檔免重複耗用 Token & 支援內建極速朗讀</p>
                                 </div>
                             </div>
 
@@ -925,8 +930,8 @@
                                     </span>
                                     <span id="voice-status-text">準備導讀中...</span>
                                 </div>
-                                <button id="regenerate-ai-voice-btn" type="button" class="hidden text-[11px] text-slate-400 hover:text-amber-600 font-medium transition-colors" title="重新撰寫不同切角的微課堂講稿">
-                                    <i class="fa-solid fa-arrows-rotate mr-0.5"></i>換個講法
+                                <button id="regenerate-ai-voice-btn" type="button" class="hidden text-[11px] text-slate-400 hover:text-amber-600 font-medium transition-colors" title="重新生成講稿與語音並更新雲端 Storage 檔案">
+                                    <i class="fa-solid fa-arrows-rotate mr-0.5"></i>重新生成並更新雲端
                                 </button>
                             </div>
 
@@ -1980,6 +1985,7 @@
 
         // 雙模式語音導讀元件綁定
         const aiVoiceSelect = document.getElementById('ai-voice-select');
+        const voiceCloudBadge = document.getElementById('voice-cloud-badge');
         const playAiVoiceBtn = document.getElementById('play-ai-voice-btn');
         const playAiVoiceLabel = document.getElementById('play-ai-voice-label');
         const playFastVoiceBtn = document.getElementById('play-fast-voice-btn');
@@ -2015,9 +2021,11 @@
 
         // 語音導讀快取與播放狀態
         let aiScriptsCache = {};     // { [theoryId]: "生成的口語微課堂講稿" }
-        let aiAudioUrlCache = {};    // { ["theoryId_voiceName"]: "blob:..." }
+        let aiAudioUrlCache = {};    // { ["theoryId_voiceName"]: "https://... 或 blob:..." }
+        let aiAudioSourceMap = {};   // { ["theoryId_voiceName"]: "cloud" | "local" }
         let activeSpeakingCardId = null;
         let aiVoiceRequestId = 0;    // 防止快速切換卡片時舊請求覆蓋新狀態
+        let cloudCheckSeq = 0;       // 防止快速切換卡片時舊雲端查詢覆蓋 UI
 
         // 讀取本地資料 (免資料庫本機持久化)
         try {
@@ -2377,13 +2385,93 @@
             saveCurrentNote(true);
         });
 
-        // --- 雙模式語音導讀系統 (AI 微課堂講稿生成 + Gemini TTS 真人發聲 + 內建極速朗讀) ---
+        // --- 雙模式語音導讀系統 (AI 微課堂講稿生成 + Gemini TTS 真人發聲 + 雲端 Storage 永久快取 + 內建極速朗讀) ---
         function stripHtmlToPlain(html) {
             return String(html || '')
                 .replace(/<br\s*\/?>/gi, '。')
                 .replace(/<[^>]*>?/gm, '')
                 .replace(/\s+/g, ' ')
                 .trim();
+        }
+
+        // 本機 IndexedDB 音檔備援快取（即使雲端 Storage 權限尚未開啟也能在本機免耗 Token 重播）
+        function openVoiceIdb() {
+            return new Promise((resolve, reject) => {
+                if (!('indexedDB' in window)) return reject(new Error('No IndexedDB'));
+                const req = indexedDB.open('Tony120MicroLecturesDB', 1);
+                req.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains('audios')) {
+                        db.createObjectStore('audios');
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function saveLocalIdbAudio(cacheKey, wavBlob, scriptText) {
+            try {
+                const idb = await openVoiceIdb();
+                await new Promise((resolve, reject) => {
+                    const tx = idb.transaction('audios', 'readwrite');
+                    tx.objectStore('audios').put({ wavBlob, scriptText, savedAt: Date.now() }, cacheKey);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => reject(tx.error);
+                });
+            } catch (e) {}
+        }
+
+        async function getLocalIdbAudio(cacheKey) {
+            try {
+                const idb = await openVoiceIdb();
+                return await new Promise((resolve, reject) => {
+                    const tx = idb.transaction('audios', 'readonly');
+                    const req = tx.objectStore('audios').get(cacheKey);
+                    req.onsuccess = () => resolve(req.result || null);
+                    req.onerror = () => reject(req.error);
+                });
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function setVoiceCloudBadge(mode, customLabel = '') {
+            if (!voiceCloudBadge) return;
+            if (mode === 'checking') {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-cloud-arrow-down animate-pulse"></i> ${customLabel || '檢查雲端音檔...'}`;
+            } else if (mode === 'cloud-ready') {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-cloud-arrow-down"></i> ${customLabel || '雲端已快取（免 Token 秒播）'}`;
+            } else if (mode === 'uploading') {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-cloud-arrow-up animate-bounce"></i> ${customLabel || '正在存入雲端 Storage...'}`;
+            } else if (mode === 'local-ready') {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-800';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-hard-drive"></i> ${customLabel || '本機已快取（免 Token）'}`;
+            } else if (mode === 'script-only') {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-file-lines"></i> ${customLabel || '雲端已有講稿（僅需合成此音色）'}`;
+            } else {
+                voiceCloudBadge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-600';
+                voiceCloudBadge.innerHTML = `<i class="fa-solid fa-cloud"></i> ${customLabel || '首次生成自動存雲端'}`;
+            }
+        }
+
+        function refreshAiPlayButtonLabel() {
+            if (!currentTheory) {
+                playAiVoiceLabel.textContent = 'AI 真人微課堂導讀';
+                return;
+            }
+            const cacheKey = `${currentTheory.id}_${aiVoiceSelect.value}`;
+            if (aiAudioUrlCache[cacheKey]) {
+                playAiVoiceLabel.textContent = aiAudioSourceMap[cacheKey] === 'cloud'
+                    ? '播放雲端微課堂（免 Token）'
+                    : '播放已快取微課堂（免 Token）';
+            } else {
+                playAiVoiceLabel.textContent = 'AI 真人微課堂導讀';
+            }
         }
 
         function buildCardRawSpeechText(theory) {
@@ -2416,41 +2504,132 @@
             updateCardSpeakerIcons();
 
             playAiVoiceBtn.disabled = false;
-            playAiVoiceLabel.textContent = 'AI 真人微課堂導讀';
+            refreshAiPlayButtonLabel();
             playFastVoiceLabel.textContent = '內建極速朗讀';
             stopVoiceBtn.classList.add('hidden');
             stopVoiceBtn.classList.remove('inline-flex');
             voiceWaveIcon.classList.add('hidden');
         }
 
-        function syncModalVoicePanelForTheory(theory) {
+        async function syncModalVoicePanelForTheory(theory) {
+            const seq = ++cloudCheckSeq;
+            const voiceName = aiVoiceSelect.value || 'Orus';
+            const cacheKey = `${theory.id}_${voiceName}`;
+
             voiceErrorBox.classList.add('hidden');
             aiTtsAudio.classList.add('hidden');
             regenerateAiVoiceBtn.classList.add('hidden');
 
-            const cachedScript = aiScriptsCache[theory.id];
-            const cacheKey = `${theory.id}_${aiVoiceSelect.value}`;
-            const cachedAudioUrl = aiAudioUrlCache[cacheKey];
-
-            if (cachedScript) {
+            // 1. 優先檢查記憶體中是否已有音檔與講稿
+            if (aiAudioUrlCache[cacheKey]) {
+                const sourceType = aiAudioSourceMap[cacheKey] === 'cloud' ? 'cloud-ready' : 'local-ready';
+                setVoiceCloudBadge(sourceType);
+                refreshAiPlayButtonLabel();
                 voiceStageBox.classList.remove('hidden');
-                voiceScriptContainer.classList.remove('hidden');
-                voiceScriptText.textContent = cachedScript;
+                if (aiScriptsCache[theory.id]) {
+                    voiceScriptContainer.classList.remove('hidden');
+                    voiceScriptText.textContent = aiScriptsCache[theory.id];
+                }
                 regenerateAiVoiceBtn.classList.remove('hidden');
                 voiceWaveIcon.classList.add('hidden');
+                aiTtsAudio.src = aiAudioUrlCache[cacheKey];
+                aiTtsAudio.classList.remove('hidden');
+                voiceStatusText.textContent = sourceType === 'cloud-ready'
+                    ? '☁️ 已載入雲端 Storage 微課堂音檔，點擊即可零 Token 秒播'
+                    : '已載入本機快取微課堂音檔，點擊即可免 Token 播放';
+                return;
+            }
 
-                if (cachedAudioUrl) {
-                    aiTtsAudio.src = cachedAudioUrl;
-                    aiTtsAudio.classList.remove('hidden');
-                    voiceStatusText.textContent = '已備妥 AI 微課堂音檔與講稿，點擊即可播放';
-                } else {
-                    voiceStatusText.textContent = '已載入上次生成的微課堂講稿，點擊「AI 真人微課堂導讀」即可合成發聲';
-                }
+            // 先顯示既有本地文字講稿（若有）並檢查雲端 Storage
+            if (aiScriptsCache[theory.id]) {
+                voiceStageBox.classList.remove('hidden');
+                voiceScriptContainer.classList.remove('hidden');
+                voiceScriptText.textContent = aiScriptsCache[theory.id];
+                voiceWaveIcon.classList.add('hidden');
+                voiceStatusText.textContent = '正在查詢雲端 Storage 是否已有此音色音檔...';
             } else {
                 voiceStageBox.classList.add('hidden');
                 voiceScriptContainer.classList.add('hidden');
                 voiceScriptText.textContent = '';
             }
+
+            setVoiceCloudBadge('checking');
+            refreshAiPlayButtonLabel();
+
+            // 2. 向 Firebase Cloud Storage & Firestore 查詢是否已生成過
+            if (typeof window.tonyGetCloudMicroLecture === 'function') {
+                try {
+                    const cloudData = await window.tonyGetCloudMicroLecture(theory.id, voiceName);
+                    if (seq !== cloudCheckSeq || !currentTheory || currentTheory.id !== theory.id) return;
+
+                    if (cloudData && cloudData.scriptText) {
+                        aiScriptsCache[theory.id] = cloudData.scriptText;
+                        try { localStorage.setItem('tony_120_ai_scripts_cache', JSON.stringify(aiScriptsCache)); } catch (e) {}
+                    }
+
+                    if (cloudData && cloudData.audioUrl) {
+                        aiAudioUrlCache[cacheKey] = cloudData.audioUrl;
+                        aiAudioSourceMap[cacheKey] = 'cloud';
+                        setVoiceCloudBadge('cloud-ready');
+                        refreshAiPlayButtonLabel();
+
+                        voiceStageBox.classList.remove('hidden');
+                        if (aiScriptsCache[theory.id]) {
+                            voiceScriptContainer.classList.remove('hidden');
+                            voiceScriptText.textContent = aiScriptsCache[theory.id];
+                        }
+                        regenerateAiVoiceBtn.classList.remove('hidden');
+                        voiceWaveIcon.classList.add('hidden');
+                        aiTtsAudio.src = cloudData.audioUrl;
+                        aiTtsAudio.classList.remove('hidden');
+                        voiceStatusText.textContent = '☁️ 雲端 Storage 已有此微課堂音檔，點擊即可直接播放（不耗 Token）';
+                        return;
+                    }
+                } catch (e) {}
+            }
+
+            if (seq !== cloudCheckSeq || !currentTheory || currentTheory.id !== theory.id) return;
+
+            // 3. 備援檢查瀏覽器本機 IndexedDB 音檔快取
+            const localRecord = await getLocalIdbAudio(cacheKey);
+            if (seq !== cloudCheckSeq || !currentTheory || currentTheory.id !== theory.id) return;
+
+            if (localRecord && localRecord.wavBlob) {
+                const blobUrl = URL.createObjectURL(localRecord.wavBlob);
+                aiAudioUrlCache[cacheKey] = blobUrl;
+                aiAudioSourceMap[cacheKey] = 'local';
+                if (localRecord.scriptText && !aiScriptsCache[theory.id]) {
+                    aiScriptsCache[theory.id] = localRecord.scriptText;
+                }
+                setVoiceCloudBadge('local-ready');
+                refreshAiPlayButtonLabel();
+
+                voiceStageBox.classList.remove('hidden');
+                if (aiScriptsCache[theory.id]) {
+                    voiceScriptContainer.classList.remove('hidden');
+                    voiceScriptText.textContent = aiScriptsCache[theory.id];
+                }
+                regenerateAiVoiceBtn.classList.remove('hidden');
+                voiceWaveIcon.classList.add('hidden');
+                aiTtsAudio.src = blobUrl;
+                aiTtsAudio.classList.remove('hidden');
+                voiceStatusText.textContent = '已載入本機快取音檔，點擊即可直接播放（不耗 Token）';
+                return;
+            }
+
+            // 4. 尚未生成過此音色音檔
+            if (aiScriptsCache[theory.id]) {
+                setVoiceCloudBadge('script-only');
+                voiceStageBox.classList.remove('hidden');
+                voiceScriptContainer.classList.remove('hidden');
+                voiceScriptText.textContent = aiScriptsCache[theory.id];
+                regenerateAiVoiceBtn.classList.remove('hidden');
+                voiceWaveIcon.classList.add('hidden');
+                voiceStatusText.textContent = '已載入微課堂講稿（免重寫講稿），點擊「AI 真人微課堂導讀」即可合成語音並存入雲端';
+            } else {
+                setVoiceCloudBadge('empty');
+            }
+            refreshAiPlayButtonLabel();
         }
 
         function pickBestChineseVoice() {
@@ -2646,27 +2825,96 @@
             playAiVoiceBtn.disabled = true;
 
             try {
-                // 若已有同音色快取且非強制重產，直接秒播
-                if (!forceRegenerate && aiScriptsCache[theory.id] && aiAudioUrlCache[audioCacheKey]) {
-                    voiceScriptContainer.classList.remove('hidden');
-                    voiceScriptText.textContent = aiScriptsCache[theory.id];
+                // 1. 若記憶體已有同音色快取且非強制重產，直接零 Token 秒播
+                if (!forceRegenerate && aiAudioUrlCache[audioCacheKey]) {
+                    if (aiScriptsCache[theory.id]) {
+                        voiceScriptContainer.classList.remove('hidden');
+                        voiceScriptText.textContent = aiScriptsCache[theory.id];
+                    }
                     regenerateAiVoiceBtn.classList.remove('hidden');
                     aiTtsAudio.src = aiAudioUrlCache[audioCacheKey];
                     aiTtsAudio.classList.remove('hidden');
                     playAiVoiceBtn.disabled = false;
+                    refreshAiPlayButtonLabel();
                     stopVoiceBtn.classList.remove('hidden');
                     stopVoiceBtn.classList.add('inline-flex');
-                    voiceStatusText.textContent = `正在播放 AI 真人微課堂（${voiceName}）...`;
+                    const isCloud = aiAudioSourceMap[audioCacheKey] === 'cloud';
+                    setVoiceCloudBadge(isCloud ? 'cloud-ready' : 'local-ready');
+                    voiceStatusText.textContent = isCloud
+                        ? `☁️ 正在串流雲端微課堂音檔（${voiceName}｜零 Token 消耗）...`
+                        : `正在播放已快取微課堂音檔（${voiceName}｜零 Token 消耗）...`;
                     await aiTtsAudio.play();
                     return;
                 }
 
-                // Step 1: 生成約 45 秒口語微課堂講稿
+                // 2. 若非強制重產，先再次確認雲端 Storage / 本機 IndexedDB 是否已有音檔（避免重複呼叫 API）
+                if (!forceRegenerate) {
+                    playAiVoiceLabel.textContent = '檢查雲端音檔...';
+                    voiceStatusText.textContent = '正在檢查雲端 Storage 是否已有現成導讀音檔...';
+
+                    if (typeof window.tonyGetCloudMicroLecture === 'function') {
+                        const cloudHit = await window.tonyGetCloudMicroLecture(theory.id, voiceName);
+                        if (reqId !== aiVoiceRequestId) return;
+
+                        if (cloudHit && cloudHit.scriptText && !aiScriptsCache[theory.id]) {
+                            aiScriptsCache[theory.id] = cloudHit.scriptText;
+                            try { localStorage.setItem('tony_120_ai_scripts_cache', JSON.stringify(aiScriptsCache)); } catch (e) {}
+                        }
+
+                        if (cloudHit && cloudHit.audioUrl) {
+                            aiAudioUrlCache[audioCacheKey] = cloudHit.audioUrl;
+                            aiAudioSourceMap[audioCacheKey] = 'cloud';
+                            setVoiceCloudBadge('cloud-ready');
+                            if (aiScriptsCache[theory.id]) {
+                                voiceScriptContainer.classList.remove('hidden');
+                                voiceScriptText.textContent = aiScriptsCache[theory.id];
+                            }
+                            regenerateAiVoiceBtn.classList.remove('hidden');
+                            aiTtsAudio.src = cloudHit.audioUrl;
+                            aiTtsAudio.classList.remove('hidden');
+                            playAiVoiceBtn.disabled = false;
+                            refreshAiPlayButtonLabel();
+                            stopVoiceBtn.classList.remove('hidden');
+                            stopVoiceBtn.classList.add('inline-flex');
+                            voiceStatusText.textContent = `☁️ 正在串流雲端微課堂音檔（${voiceName}｜零 Token 消耗）...`;
+                            await aiTtsAudio.play();
+                            return;
+                        }
+                    }
+
+                    const idbHit = await getLocalIdbAudio(audioCacheKey);
+                    if (reqId !== aiVoiceRequestId) return;
+                    if (idbHit && idbHit.wavBlob) {
+                        const localUrl = URL.createObjectURL(idbHit.wavBlob);
+                        aiAudioUrlCache[audioCacheKey] = localUrl;
+                        aiAudioSourceMap[audioCacheKey] = 'local';
+                        if (idbHit.scriptText && !aiScriptsCache[theory.id]) {
+                            aiScriptsCache[theory.id] = idbHit.scriptText;
+                        }
+                        setVoiceCloudBadge('local-ready');
+                        if (aiScriptsCache[theory.id]) {
+                            voiceScriptContainer.classList.remove('hidden');
+                            voiceScriptText.textContent = aiScriptsCache[theory.id];
+                        }
+                        regenerateAiVoiceBtn.classList.remove('hidden');
+                        aiTtsAudio.src = localUrl;
+                        aiTtsAudio.classList.remove('hidden');
+                        playAiVoiceBtn.disabled = false;
+                        refreshAiPlayButtonLabel();
+                        stopVoiceBtn.classList.remove('hidden');
+                        stopVoiceBtn.classList.add('inline-flex');
+                        voiceStatusText.textContent = `正在播放本機快取微課堂（${voiceName}｜零 Token 消耗）...`;
+                        await aiTtsAudio.play();
+                        return;
+                    }
+                }
+
+                // Step 1: 雲端尚無此音檔，開始首次生成約 45 秒口語微課堂講稿
                 let scriptText = (!forceRegenerate && aiScriptsCache[theory.id]) ? aiScriptsCache[theory.id] : '';
 
                 if (!scriptText) {
                     playAiVoiceLabel.textContent = '撰寫微課堂講稿中...';
-                    voiceStatusText.textContent = 'Step 1/2：AI 導師正在將理論轉化為 45 秒口語微課堂講稿...';
+                    voiceStatusText.textContent = 'Step 1/2：AI 導師正在首次撰寫 45 秒口語微課堂講稿...';
 
                     const scriptSystemPrompt = `你是楊文澤 (TONY YANG) 老師——擁有豐富實戰經驗的 AI 共創導師與商業戰略顧問。
 請將使用者提供的理論卡片，改寫成一段約 45 秒（約 160～210 個繁體中文字）的「口語微課堂導讀講稿」。
@@ -2702,14 +2950,14 @@
                     } catch (e) {}
                 }
 
-                // 立即先呈現逐字稿，讓學員在等待 2 秒合成音訊時就能同步閱讀！
+                // 立即先呈現逐字稿，讓學員在等待合成音訊時就能同步閱讀
                 voiceScriptContainer.classList.remove('hidden');
                 voiceScriptText.textContent = scriptText;
                 regenerateAiVoiceBtn.classList.remove('hidden');
 
                 // Step 2: 呼叫 Gemini 2.5 Flash TTS 合成真人語音
                 playAiVoiceLabel.textContent = '合成真人語音中...';
-                voiceStatusText.textContent = `Step 2/2：正在為您合成真人導師語音（${voiceName}）...`;
+                voiceStatusText.textContent = `Step 2/2：正在合成真人導師語音（${voiceName}），完成後將自動存入雲端...`;
 
                 const ttsResult = await fetchGeminiTtsWithBackoff(scriptText, voiceName);
                 if (reqId !== aiVoiceRequestId) return;
@@ -2725,27 +2973,63 @@
                 const pcmBuffer = base64ToArrayBuffer(audioBase64);
                 const pcm16 = new Int16Array(pcmBuffer);
                 const wavBlob = pcmToWav(pcm16, sampleRate);
-                const audioUrl = URL.createObjectURL(wavBlob);
+                const localAudioUrl = URL.createObjectURL(wavBlob);
 
-                aiAudioUrlCache[audioCacheKey] = audioUrl;
+                // 先寫入本機記憶體與 IndexedDB 並立即開始播放（零等待體驗）
+                aiAudioUrlCache[audioCacheKey] = localAudioUrl;
+                aiAudioSourceMap[audioCacheKey] = 'local';
+                saveLocalIdbAudio(audioCacheKey, wavBlob, scriptText);
 
-                aiTtsAudio.src = audioUrl;
+                aiTtsAudio.src = localAudioUrl;
                 aiTtsAudio.classList.remove('hidden');
                 playAiVoiceBtn.disabled = false;
-                playAiVoiceLabel.textContent = 'AI 真人微課堂導讀';
+                refreshAiPlayButtonLabel();
                 stopVoiceBtn.classList.remove('hidden');
                 stopVoiceBtn.classList.add('inline-flex');
-                voiceStatusText.textContent = `正在播放 AI 真人微課堂（${voiceName}）`;
+                voiceStatusText.textContent = `正在播放 AI 真人微課堂（${voiceName}），同步上傳雲端 Storage 中...`;
+                setVoiceCloudBadge('uploading');
 
-                await aiTtsAudio.play();
+                aiTtsAudio.play().catch(() => {});
+
+                // Step 3: 背景非同步上傳 WAV 音檔至 Firebase Cloud Storage 並寫入 Firestore 索引
+                if (typeof window.tonySaveCloudMicroLecture === 'function') {
+                    window.tonySaveCloudMicroLecture({
+                        theoryId: theory.id,
+                        theoryTitle: theory.title,
+                        voiceName,
+                        scriptText,
+                        wavBlob
+                    }).then((uploadRes) => {
+                        if (uploadRes && uploadRes.storageSynced && uploadRes.audioUrl) {
+                            // 下次起改用永久雲端 URL（注意：不中斷目前正在播放的本地 Blob 音訊）
+                            aiAudioUrlCache[audioCacheKey] = uploadRes.audioUrl;
+                            aiAudioSourceMap[audioCacheKey] = 'cloud';
+                            if (currentTheory && currentTheory.id === theory.id && aiVoiceSelect.value === voiceName) {
+                                setVoiceCloudBadge('cloud-ready', '已存入雲端 Storage（下次免 Token）');
+                                refreshAiPlayButtonLabel();
+                                showToast('微課堂語音已存入雲端 Storage，下次可直接秒播！', 'fa-solid fa-cloud-arrow-up text-emerald-400');
+                            }
+                        } else {
+                            if (currentTheory && currentTheory.id === theory.id && aiVoiceSelect.value === voiceName) {
+                                setVoiceCloudBadge('local-ready', '講稿已存雲端／音檔已快取於本機');
+                            }
+                        }
+                    }).catch(() => {
+                        if (currentTheory && currentTheory.id === theory.id && aiVoiceSelect.value === voiceName) {
+                            setVoiceCloudBadge('local-ready');
+                        }
+                    });
+                }
+
                 if (window.tonyLogMemberActivity) {
-                    window.tonyLogMemberActivity(`收聽 AI 微課堂導讀：#${theory.id} ${theory.title}`);
+                    window.tonyLogMemberActivity(`生成並收聽 AI 微課堂導讀：#${theory.id} ${theory.title} (${voiceName})`);
                 }
             } catch (err) {
                 if (reqId !== aiVoiceRequestId) return;
                 playAiVoiceBtn.disabled = false;
-                playAiVoiceLabel.textContent = 'AI 真人微課堂導讀';
+                refreshAiPlayButtonLabel();
                 voiceWaveIcon.classList.add('hidden');
+                setVoiceCloudBadge('empty');
                 voiceStatusText.textContent = 'AI 語音連線受阻';
                 voiceErrorBox.classList.remove('hidden');
                 voiceErrorMsg.textContent = `無法完成 AI 語音合成（${err.message || '連線異常'}）。若您在外部環境開啟此檔案，請設定個人免費 Gemini API Key，或先點擊下方改用內建語音朗讀。`;
@@ -2756,10 +3040,9 @@
         playAiVoiceBtn.addEventListener('click', () => playAiMicroLecture(false));
         regenerateAiVoiceBtn.addEventListener('click', () => {
             if (!currentTheory) return;
-            // 清除該理論舊的音訊快取並重新生成講稿
-            Object.keys(aiAudioUrlCache).forEach(k => {
-                if (k.startsWith(`${currentTheory.id}_`)) delete aiAudioUrlCache[k];
-            });
+            const cacheKey = `${currentTheory.id}_${aiVoiceSelect.value}`;
+            delete aiAudioUrlCache[cacheKey];
+            delete aiAudioSourceMap[cacheKey];
             playAiMicroLecture(true);
         });
         playFastVoiceBtn.addEventListener('click', () => playModalFastSpeech(false));
@@ -2772,7 +3055,8 @@
 
         aiVoiceSelect.addEventListener('change', () => {
             try { localStorage.setItem('tony_120_preferred_voice', aiVoiceSelect.value); } catch (e) {}
-            if (currentTheory && aiScriptsCache[currentTheory.id]) {
+            if (currentTheory) {
+                stopAllVoicePlayback();
                 syncModalVoicePanelForTheory(currentTheory);
             }
         });
@@ -2821,7 +3105,7 @@
         // --- Gemini API 呼叫與指數退避重試 (AI 商業處方籤) ---
         async function fetchGeminiWithBackoff(payload) {
             const apiKey = customApiKey.trim() || "";
-            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
             const delays = [1000, 2000, 4000];
 
             for (let attempt = 0; attempt <= delays.length; attempt++) {
@@ -2864,7 +3148,6 @@
             aiErrorBox.classList.add('hidden');
             aiResultContainer.classList.add('hidden');
 
-            // 建立 120 理論精簡索引供模型精準對應
             const catalogText = theories.map(t => `${t.id}. ${t.title} (${t.eng}) [${t.categoryLabel}]: ${t.quote}`).join('\n');
 
             const systemPrompt = `你是楊文澤 (TONY YANG) 老師——擁有豐富實戰經驗的資深數位行銷科技顧問、AI 共創導師與商業戰略家。
@@ -2979,7 +3262,6 @@ ${catalogText}`;
 
         // --- 講義匯出與預覽管理 ---
         function getHandoutItems() {
-            // 收集所有「已收藏」或「有寫筆記」的理論，按編號排序
             return theories.filter(t => savedIds.includes(t.id) || (userNotes[t.id] && userNotes[t.id].trim() !== ''));
         }
 
@@ -3004,7 +3286,6 @@ ${catalogText}`;
                 return;
             }
 
-            // 1. 顯示已儲存的 AI 商業處方籤
             if (savedPrescriptions.length > 0) {
                 const aiSection = document.createElement('div');
                 aiSection.className = 'space-y-3 mb-6';
@@ -3038,7 +3319,6 @@ ${catalogText}`;
                 handoutPreviewList.appendChild(aiSection);
             }
 
-            // 2. 顯示收藏與實戰筆記理論清單
             if (items.length > 0) {
                 const listHeader = document.createElement('h4');
                 listHeader.className = 'text-sm font-bold text-slate-800 border-b border-slate-200 pb-2 mb-3';
@@ -3181,7 +3461,7 @@ ${catalogText}`;
             return `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="UTF-8"><title>120大效應與理論_個人實戰講義_${author}</title><link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;600;700;900&display=swap" rel="stylesheet"><style>body{padding:32px 20px;background:#f8fafc;}@media print{body{padding:0;background:#fff;}.no-print{display:none!important;}}</style></head><body><div class="no-print" style="max-width:820px;margin:0 auto 20px;text-align:right;"><button onclick="window.print()" style="background:#d97706;color:#fff;border:none;padding:8px 18px;border-radius:8px;font-weight:700;cursor:pointer;">🖨️ 列印或另存為 PDF</button></div>${bodyHtml}</body></html>`;
         }
 
-        // 建立專為 Microsoft Word 最佳化的 .doc 文件內容 (支援整頁模式、表格排版與繁體中文防亂碼 BOM)
+        // 建立專為 Microsoft Word 最佳化的 .doc 文件內容
         function buildWordDocContent() {
             const items = getHandoutItems();
             const author = escapeHtml(handoutStudentName.value.trim() || '個人實戰學習講義');
@@ -3310,7 +3590,6 @@ ${catalogText}`;
                 </html>
             `;
 
-            // 加上 UTF-8 BOM (\ufeff) 確保舊版與新版 Microsoft Word 開啟繁體中文皆不會亂碼
             return '\ufeff' + docHtml;
         }
 
@@ -3454,7 +3733,6 @@ ${catalogText}`;
             savedPrescriptions.unshift(lastAiPrescription);
             persistPrescriptions();
 
-            // 同步將推薦的 3 則理論加入收藏
             lastAiPrescription.prescriptions.forEach(p => {
                 if (!savedIds.includes(p.theoryId)) savedIds.push(p.theoryId);
             });
@@ -3656,6 +3934,12 @@ ${catalogText}`;
             getDocs,
             arrayUnion
         } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import {
+            getStorage,
+            ref as storageRef,
+            uploadBytes,
+            getDownloadURL
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js";
 
         // TONY 老師專屬真實 Firebase 金鑰（正式環境）
         const firebaseConfig = {
@@ -3673,11 +3957,13 @@ ${catalogText}`;
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
+        const storage = getStorage(app);
         const googleProvider = new GoogleAuthProvider();
 
-        // 支援標準根集合 users，若規則限定則自動備援至 artifacts 路徑
+        // 支援標準根集合 users / micro_lectures，若規則限定則自動備援至 artifacts 路徑
         let activeUsersCollectionPath = ["users"];
         let activeDeletedCollectionPath = ["deleted_users"];
+        let activeLecturesCollectionPath = ["micro_lectures"];
 
         function getUsersColRef() {
             return collection(db, ...activeUsersCollectionPath);
@@ -3688,6 +3974,121 @@ ${catalogText}`;
         function getDeletedDocRef(uid) {
             return doc(db, ...activeDeletedCollectionPath, uid);
         }
+        function getLectureDocRef(docId) {
+            return doc(db, ...activeLecturesCollectionPath, docId);
+        }
+
+        async function safeLectureFirestoreOp(fn) {
+            try {
+                return await fn();
+            } catch (err) {
+                if (err?.code === "permission-denied" && activeLecturesCollectionPath.length === 1) {
+                    activeLecturesCollectionPath = ["artifacts", "g53-theoretical-frameworks", "public", "data", "micro_lectures"];
+                    return await fn();
+                }
+                throw err;
+            }
+        }
+
+        // --- 雲端微課堂語音快取服務 (Firebase Cloud Storage + Firestore) ---
+        window.tonyGetCloudMicroLecture = async function(theoryId, voiceName) {
+            if (!auth.currentUser) return null;
+            const voiceDocId = `theory_${theoryId}_${voiceName}`;
+            const sharedScriptDocId = `theory_${theoryId}_script`;
+            const storagePath = `micro_lectures/theory_${theoryId}_${voiceName}.wav`;
+
+            let scriptText = "";
+            let audioUrl = "";
+
+            // 1. 先從 Firestore 讀取該理論+音色的講稿與音檔 URL
+            try {
+                const snap = await safeLectureFirestoreOp(() => getDoc(getLectureDocRef(voiceDocId)));
+                if (snap.exists()) {
+                    const data = snap.data();
+                    scriptText = data.scriptText || "";
+                    audioUrl = data.audioUrl || "";
+                }
+            } catch (e) {}
+
+            // 2. 若該音色尚未有講稿，檢查是否有其他音色已生成過的共用講稿（節省 LLM 講稿生成 Token）
+            if (!scriptText) {
+                try {
+                    const scriptSnap = await safeLectureFirestoreOp(() => getDoc(getLectureDocRef(sharedScriptDocId)));
+                    if (scriptSnap.exists()) {
+                        scriptText = scriptSnap.data().scriptText || "";
+                    }
+                } catch (e) {}
+            }
+
+            // 3. 若 Firestore 沒有紀錄 URL，直接向 Firebase Cloud Storage 檢查音檔是否存在
+            if (!audioUrl) {
+                try {
+                    const fileRef = storageRef(storage, storagePath);
+                    audioUrl = await getDownloadURL(fileRef);
+                } catch (e) {
+                    // storage/object-not-found 代表尚未生成過此音檔
+                }
+            }
+
+            if (!audioUrl && !scriptText) return null;
+            return { theoryId, voiceName, scriptText, audioUrl };
+        };
+
+        window.tonySaveCloudMicroLecture = async function({ theoryId, theoryTitle, voiceName, scriptText, wavBlob }) {
+            if (!auth.currentUser) return { ok: false, storageSynced: false };
+            const voiceDocId = `theory_${theoryId}_${voiceName}`;
+            const sharedScriptDocId = `theory_${theoryId}_script`;
+            const storagePath = `micro_lectures/theory_${theoryId}_${voiceName}.wav`;
+            const nowIso = new Date().toISOString();
+
+            let downloadUrl = "";
+            let storageSynced = false;
+
+            // 1. 上傳 WAV 二進位音檔至 Firebase Cloud Storage (設定一年長期快取標頭)
+            try {
+                const fileRef = storageRef(storage, storagePath);
+                await uploadBytes(fileRef, wavBlob, {
+                    contentType: "audio/wav",
+                    cacheControl: "public,max-age=31536000",
+                    customMetadata: {
+                        theoryId: String(theoryId),
+                        theoryTitle: String(theoryTitle || ""),
+                        voiceName: String(voiceName)
+                    }
+                });
+                downloadUrl = await getDownloadURL(fileRef);
+                storageSynced = true;
+            } catch (storageErr) {
+                console.warn("Firebase Storage upload warning (請確認 Storage Security Rules 已開放登入會員寫入 micro_lectures/):", storageErr);
+            }
+
+            // 2. 將講稿與雲端音檔下載網址寫入 Firestore，讓全平台所有學員共享免耗 Token
+            try {
+                await safeLectureFirestoreOp(async () => {
+                    await setDoc(getLectureDocRef(sharedScriptDocId), {
+                        theoryId,
+                        theoryTitle: theoryTitle || "",
+                        scriptText,
+                        updatedAt: nowIso,
+                        updatedBy: auth.currentUser?.email || ""
+                    }, { merge: true });
+
+                    await setDoc(getLectureDocRef(voiceDocId), {
+                        theoryId,
+                        theoryTitle: theoryTitle || "",
+                        voiceName,
+                        scriptText,
+                        ...(downloadUrl ? { audioUrl: downloadUrl } : {}),
+                        updatedAt: nowIso,
+                        updatedBy: auth.currentUser?.email || ""
+                    }, { merge: true });
+                });
+            } catch (dbErr) {
+                console.warn("Firestore micro_lectures metadata sync warning:", dbErr);
+            }
+
+            return { ok: true, storageSynced, audioUrl: downloadUrl };
+        };
 
         async function safeFirestoreOp(fn) {
             try {
@@ -3749,7 +4150,6 @@ ${catalogText}`;
         const generateAiReportBtn = document.getElementById("generate-ai-report-btn");
         const adminReportLoading = document.getElementById("admin-report-loading");
         const adminReportOutputBox = document.getElementById("admin-report-output-box");
-        const adminReportTitle = document.getElementById("admin-report-title");
         const adminReportMeta = document.getElementById("admin-report-meta");
         const adminReportContent = document.getElementById("admin-report-content");
         const exportAiReportWordBtn = document.getElementById("export-ai-report-word-btn");
@@ -3763,8 +4163,8 @@ ${catalogText}`;
         // --- 狀態變數 ---
         let currentMemberProfile = null;
         let allMembersCache = [];
-        let pendingVerificationCredentials = null; // 供未驗證信箱重寄驗證信用
-        let pendingRegistrationLock = false;       // 註冊流程中暫停自動進入主畫面
+        let pendingVerificationCredentials = null;
+        let pendingRegistrationLock = false;
         let pendingDeleteTarget = null;
         let lastGeneratedReportData = null;
 
@@ -3793,7 +4193,6 @@ ${catalogText}`;
                 .replace(/"/g, "&quot;");
         }
 
-        // 顯示登入閘門提示訊息 (type: 'success' 綠字 | 'error' 紅字 | 'info' 琥珀色)
         function showAuthAlert(htmlMessage, type = "info", showResend = false) {
             authAlertBox.classList.remove(
                 "hidden",
@@ -3817,7 +4216,6 @@ ${catalogText}`;
             authResendBox.classList.add("hidden");
         }
 
-        // 切換登入 / 註冊 / 忘記密碼視圖
         function switchAuthMode(mode, keepAlert = false) {
             if (!keepAlert) clearAuthAlert();
 
@@ -3856,7 +4254,6 @@ ${catalogText}`;
         });
         backToLoginBtn.addEventListener("click", () => switchAuthMode("login"));
 
-        // 創作者簡介按鈕 (Auth Gate 內也可點擊查看)
         document.getElementById("auth-open-bio-btn").addEventListener("click", () => {
             document.getElementById("bio-modal").classList.add("active");
         });
@@ -3864,7 +4261,6 @@ ${catalogText}`;
             document.getElementById("bio-modal").classList.add("active");
         });
 
-        // 「顯示/隱藏密碼」眼睛圖示切換
         document.querySelectorAll(".toggle-pwd-btn").forEach(btn => {
             btn.addEventListener("click", () => {
                 const inputId = btn.getAttribute("data-target");
@@ -3878,7 +4274,6 @@ ${catalogText}`;
             });
         });
 
-        // 轉換 Firebase 錯誤碼為友善繁體中文
         function translateAuthError(error) {
             const code = error?.code || "";
             switch (code) {
@@ -3903,7 +4298,7 @@ ${catalogText}`;
             }
         }
 
-        // --- 2. 嚴格信箱驗證 (Double Opt-in) 註冊流程 ---
+        // --- 嚴格信箱驗證 (Double Opt-in) 註冊流程 ---
         registerForm.addEventListener("submit", async (e) => {
             e.preventDefault();
             clearAuthAlert();
@@ -3936,9 +4331,7 @@ ${catalogText}`;
                 const nowIso = new Date().toISOString();
                 const creatorFlag = isCreatorAccount(email);
 
-                // 先於登入態寫入 Firestore 會員初始資料 (含 RBAC 權限分流)
                 await safeFirestoreOp(async () => {
-                    // 若曾被刪除後重新註冊，清除停用標記
                     await deleteDoc(getDeletedDocRef(user.uid)).catch(() => {});
                     await setDoc(getUserDocRef(user.uid), {
                         uid: user.uid,
@@ -3959,7 +4352,6 @@ ${catalogText}`;
                     }, { merge: true });
                 });
 
-                // 發送驗證信並強制登出
                 await sendEmailVerification(user);
                 await signOut(auth);
 
@@ -3967,7 +4359,6 @@ ${catalogText}`;
                 document.getElementById("login-email").value = email;
                 switchAuthMode("login", true);
 
-                // 綠字提示『請至信箱點擊驗證』+ 垃圾郵件匣溫馨提醒
                 showAuthAlert(
                     `<div class="space-y-1.5">
                         <div class="text-emerald-700 font-extrabold text-sm"><i class="fa-solid fa-circle-check mr-1.5"></i>註冊成功！請至信箱點擊驗證</div>
@@ -3987,7 +4378,7 @@ ${catalogText}`;
             }
         });
 
-        // --- Email 登入流程 (嚴格檢查 emailVerified) ---
+        // --- Email 登入流程 ---
         loginForm.addEventListener("submit", async (e) => {
             e.preventDefault();
             clearAuthAlert();
@@ -4093,7 +4484,6 @@ ${catalogText}`;
             }
         });
 
-        // Google 首次登入補齊真實姓名與身分
         googleProfileForm.addEventListener("submit", async (e) => {
             e.preventDefault();
             const user = auth.currentUser;
@@ -4127,7 +4517,6 @@ ${catalogText}`;
             }
         });
 
-        // --- 登出 ---
         headerLogoutBtn.addEventListener("click", async () => {
             if (currentMemberProfile) {
                 await window.tonyLogMemberActivity("登出學習平台");
@@ -4135,7 +4524,6 @@ ${catalogText}`;
             await signOut(auth);
         });
 
-        // --- 會員學習歷史軌跡寫入橋接函式 ---
         window.tonyLogMemberActivity = async function(actionText) {
             const user = auth.currentUser;
             if (!user || !actionText) return;
@@ -4161,7 +4549,6 @@ ${catalogText}`;
             headerUserGreeting.textContent = `您好，${profile.realName || profile.email}`;
             headerUserBadge.textContent = roleLabel;
 
-            // 自動將講義匯出署名預設帶入會員真實姓名（若尚未填寫）
             const handoutNameInput = document.getElementById("handout-student-name");
             if (handoutNameInput && !handoutNameInput.value.trim() && profile.realName) {
                 handoutNameInput.value = profile.realName;
@@ -4176,7 +4563,7 @@ ${catalogText}`;
             }
         }
 
-        // --- 核心 Auth State 監聽器 (Auth Gate + RBAC 自動分流) ---
+        // --- 核心 Auth State 監聽器 ---
         onAuthStateChanged(auth, async (user) => {
             if (pendingRegistrationLock) return;
 
@@ -4192,7 +4579,6 @@ ${catalogText}`;
                 return;
             }
 
-            // 檢查 Email/Password 帳號是否已完成信箱驗證
             const isPasswordUser = user.providerData.some(p => p.providerId === "password") &&
                                    !user.providerData.some(p => p.providerId === "google.com");
             if (isPasswordUser && !user.emailVerified) {
@@ -4205,7 +4591,6 @@ ${catalogText}`;
                 const creatorFlag = isCreatorAccount(user.email);
                 const nowIso = new Date().toISOString();
 
-                // 檢查是否已被管理員刪除停權（創作者帳號永遠豁免）
                 if (!creatorFlag) {
                     const deletedSnap = await safeFirestoreOp(() => getDoc(getDeletedDocRef(user.uid)));
                     if (deletedSnap.exists()) {
@@ -4222,7 +4607,6 @@ ${catalogText}`;
                 let needGoogleProfilePrompt = false;
 
                 if (!snap.exists()) {
-                    // 首次透過 Google 登入或首次建立 Firestore 會員檔案
                     const isGoogle = user.providerData.some(p => p.providerId === "google.com");
                     profileData = {
                         uid: user.uid,
@@ -4271,7 +4655,6 @@ ${catalogText}`;
                 currentMemberProfile = profileData;
                 updateHeaderMemberBar(profileData);
 
-                // 解鎖進入主程式！
                 authGateScreen.classList.add("hidden");
                 authGateScreen.classList.remove("flex");
                 appProtectedWrapper.classList.remove("hidden");
@@ -4284,7 +4667,6 @@ ${catalogText}`;
                 }
             } catch (err) {
                 console.error("Profile sync error:", err);
-                // 即使網路波動仍確保已驗證使用者能正常使用介面
                 const creatorFlag = isCreatorAccount(user.email);
                 currentMemberProfile = {
                     uid: user.uid,
@@ -4305,9 +4687,7 @@ ${catalogText}`;
             }
         });
 
-        // ==========================================
-        // 4. 專屬管理者後台 (Admin Dashboard) 邏輯
-        // ==========================================
+        // --- 專屬管理者後台 (Admin Dashboard) 邏輯 ---
         async function loadAllMembers() {
             if (!currentMemberProfile || (currentMemberProfile.role !== "admin" && !currentMemberProfile.isCreator)) return;
             adminMembersTbody.innerHTML = `<tr><td colspan="8" class="py-10 text-center text-slate-400"><i class="fa-solid fa-circle-notch animate-spin mr-2 text-amber-500"></i>正在載入最新會員資料...</td></tr>`;
@@ -4326,7 +4706,6 @@ ${catalogText}`;
                     });
                 });
 
-                // 依創作者優先，再依註冊時間新到舊排序（JavaScript 記憶體排序，免複合索引）
                 list.sort((a, b) => {
                     if (a.isCreator && !b.isCreator) return -1;
                     if (!a.isCreator && b.isCreator) return 1;
@@ -4450,7 +4829,6 @@ ${catalogText}`;
             });
         }
 
-        // 一鍵升級 / 降級權限 (保護 mindnodeai@gmail.com 不可降維)
         async function toggleMemberRole(member) {
             if (member.isCreator || isCreatorAccount(member.email)) return;
             const nextRole = member.role === "admin" ? "user" : "admin";
@@ -4477,7 +4855,6 @@ ${catalogText}`;
             }
         }
 
-        // 刪除會員對話框與執行 (保護 mindnodeai@gmail.com 不可刪除)
         function promptDeleteMember(member) {
             if (member.isCreator || isCreatorAccount(member.email)) return;
             pendingDeleteTarget = member;
@@ -4525,7 +4902,6 @@ ${catalogText}`;
             }
         });
 
-        // 檢視會員歷史紀錄時間軸
         function openMemberHistoryModal(member) {
             document.getElementById("history-modal-title").textContent = `${member.realName || "會員"}｜歷史活動與登錄紀錄`;
             document.getElementById("history-modal-subtitle").textContent = `${member.email} · 累計登錄 ${Number(member.loginCount) || 0} 次`;
@@ -4553,7 +4929,7 @@ ${catalogText}`;
             memberHistoryModal.classList.remove("active");
         });
 
-        // --- 5. 商業數據匯出 (Export CSV 含 \ufeff BOM 防 Excel 中文亂碼) ---
+        // --- 商業數據匯出 (CSV 含 BOM) ---
         adminExportCsvBtn.addEventListener("click", () => {
             if (allMembersCache.length === 0) {
                 if (typeof showToast === "function") showToast("目前沒有會員資料可匯出", "fa-solid fa-circle-info text-amber-400");
@@ -4583,7 +4959,6 @@ ${catalogText}`;
                 ].join(",");
             });
 
-            // 強制加入 \ufeff UTF-8 BOM 確保 Excel 開啟繁體中文不亂碼
             const csvContent = "\ufeff" + [headers.map(escapeCsv).join(","), ...rows].join("\r\n");
             const dateTag = new Date().toISOString().slice(0, 10);
             const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
@@ -4601,9 +4976,7 @@ ${catalogText}`;
             }
         });
 
-        // ==========================================
-        // 6. AI 營運分析報告（設定起訖時間 + 輸出成 WORD 檔）
-        // ==========================================
+        // --- AI 營運分析報告 ---
         function initDefaultReportDates(days = "all") {
             const today = new Date();
             const endStr = today.toISOString().slice(0, 10);
@@ -4640,7 +5013,6 @@ ${catalogText}`;
                 return;
             }
 
-            // 統計區間內的註冊會員與歷史互動事件
             const periodMembers = allMembersCache.filter(m => {
                 if (!m.createdAt) return true;
                 const t = new Date(m.createdAt).getTime();
@@ -4677,7 +5049,7 @@ ${catalogText}`;
             adminReportOutputBox.classList.add("hidden");
 
             const savedGeminiKey = localStorage.getItem("tony_120_custom_gemini_key") || "";
-            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${savedGeminiKey.trim()}`;
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${savedGeminiKey.trim()}`;
 
             const promptText = `請以 TONY 楊文澤老師 SaaS 學習平台首席數據分析顧問的角色，根據以下《120大效應與理論》平台在【${startVal} 至 ${endVal}】期間的真實會員營運數據，撰寫一份結構清晰、專業且具商業落地價值的繁體中文分析報告。
 數據摘要：
@@ -4709,7 +5081,6 @@ ${catalogText}`;
                 reportBodyText = (data?.candidates?.[0]?.content?.parts?.[0]?.text || "").replace(/[*#`]/g, "").trim();
                 if (!reportBodyText) throw new Error("Empty AI response");
             } catch (err) {
-                // 若外部尚未設定 Gemini API Key，自動生成精準量化商業分析報告，確保隨時可檢視與匯出 Word
                 const studentRatio = stats.newMembersInPeriod > 0
                     ? Math.round((stats.studentsInPeriod / stats.newMembersInPeriod) * 100)
                     : 0;
